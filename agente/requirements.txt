@@ -1,0 +1,6 @@
+# Agente A2A (host MCP por dentro, servidor A2A por fora).
+# Instale a partir da raiz: pip install -r requirements.txt
+mcp==2.3.0
+mcp-types==2.3.0
+starlette==1.10.0
+uvicorn==0.54.0

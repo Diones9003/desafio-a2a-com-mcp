@@ -1,0 +1,5 @@
+# Servidor MCP (Streamable HTTP). Usa o SDK oficial `mcp` v2.
+# Instale a partir da raiz: pip install -r requirements.txt
+mcp==2.3.0
+pydantic==2.14.4
+cryptography==50.0.2

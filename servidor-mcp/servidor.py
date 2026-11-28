@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import sys
+from collections.abc import Mapping
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -46,7 +47,6 @@ DADOS = RAIZ / "dados"
 SALAS: list[dict[str, Any]] = json.loads((DADOS / "salas.json").read_text(encoding="utf-8"))
 SALAS_POR_ID = {s["id"]: s for s in SALAS}
 POLITICA_TEXTO = (DADOS / "politica-de-uso.md").read_text(encoding="utf-8")
-POLITICA_VERSAO = "2026-11-01"
 
 # Estado em memoria, vivo por toda a execucao do processo. As reservas criadas
 # por um cliente valem para os proximos (o servidor MCP e compartilhado).
@@ -122,6 +122,24 @@ def alternativas_de(sala: str, ini: datetime, fim: datetime) -> list[str]:
 def _proximo_id() -> str:
     numeros = [int(r["id"].split("-")[1]) for r in RESERVAS if r["id"].startswith("res-")]
     return f"res-{(max(numeros) + 1 if numeros else 1):04d}"
+
+
+def versao_declarada_na_politica(texto: str) -> str:
+    """Le `versao: <valor>` da primeira linha do texto de politica://uso.
+
+    O valor nao fica fixo no codigo. Se a primeira linha nao tiver esse
+    formato, a reserva falha com ToolError em vez de inventar uma versao.
+    """
+    primeira = texto.splitlines()[0].strip() if texto and texto.strip() else ""
+    prefixo = "versao:"
+    if not primeira.startswith(prefixo):
+        raise ToolError(
+            "politica://uso ilegivel: a primeira linha deve ter o formato 'versao: <valor>'"
+        )
+    valor = primeira[len(prefixo):].strip()
+    if not valor:
+        raise ToolError("politica://uso ilegivel: versao vazia na primeira linha")
+    return valor
 
 
 # --------------------------------------------------------------------------- #
@@ -210,7 +228,28 @@ class LogTraceparent:
         if meta is not None:
             dump = meta.model_dump(by_alias=True) if hasattr(meta, "model_dump") else dict(meta)
             traceparent = dump.get("traceparent")
-        log.info("MCP <- metodo=%s id=%s traceparent=%s", ctx.method, ctx.request_id, traceparent)
+        params = ctx.params if isinstance(getattr(ctx, "params", None), Mapping) else {}
+        argumentos = params.get("arguments") if isinstance(params.get("arguments"), Mapping) else {}
+        nome = params.get("name") or params.get("uri") or "-"
+        if ctx.method == "tools/call":
+            # A retomada MRTR reenvia inputResponses. O id JSON-RPC desta linha
+            # tem de ser outro, diferente do tools/call inicial da mesma sala.
+            fase = "retomada" if params.get("inputResponses") else "inicial"
+        else:
+            fase = "-"
+        sala = argumentos.get("sala") or "-"
+        inicio = argumentos.get("inicio") or "-"
+        # Nao registra requestState: ele e opaco e segue protegido pelo segredo.
+        log.info(
+            "MCP <- metodo=%s id=%s nome=%s fase=%s sala=%s inicio=%s traceparent=%s",
+            ctx.method,
+            ctx.request_id,
+            nome,
+            fase,
+            sala,
+            inicio,
+            traceparent,
+        )
         return await call_next(ctx)
 
 
@@ -282,6 +321,8 @@ def reservar_sala(
     else:
         sala_final = dados.sala
 
+    # A versao sai da primeira linha do recurso, antes de gravar a reserva.
+    versao = versao_declarada_na_politica(POLITICA_TEXTO)
     reserva = {
         "id": _proximo_id(),
         "sala": sala_final,
@@ -297,7 +338,7 @@ def reservar_sala(
         inicio=inicio,
         fim=fim,
         responsavel=responsavel,
-        politica=POLITICA_VERSAO,
+        politica=versao,
         motivo=None,
     )
 

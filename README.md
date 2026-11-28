@@ -1,29 +1,8 @@
-# A Ponte: um agente A2A com MCP por dentro
-
-*Onde termina a profundidade e começa o alcance*
-
-**Projeto:** MBA Engenharia de Software com IA — módulo *Desenvolvimento de Agentes com IA*
-**Entrega:** Central de Salas da Hill Valley Tech (servidor MCP + agente A2A)
-
-Dois processos independentes, conversando só por HTTP:
-
-| Processo | Papel | Porta | Endpoint(s) |
-| --- | --- | --- | --- |
-| `servidor-mcp/servidor.py` | Servidor **MCP** (Streamable HTTP) — expõe o domínio de salas | `7301` | `POST /mcp` |
-| `agente/agente.py` | **Host MCP** por dentro + **Servidor A2A** por fora | `7300` | `GET /.well-known/agent-card.json`, `POST /a2a` |
-
-O agente **nunca importa** as funções do servidor: ele é um cliente MCP de verdade, falando Streamable HTTP com o processo da porta 7301. O domínio (5 salas, lista de reservas e 3 regras) vem pronto em `dados/` e não é modelado de novo — nada de ORM, banco ou camada de serviços. O agente **não usa LLM**: lê um pedido em formato fixo e decide por regra.
-
----
+# A Ponte: agente A2A com MCP por dentro
 
 ## 1. Como rodar
 
-### Pré-requisitos
-
-- Python 3.10+
-- Um segredo para selar o `requestState` do MRTR (mínimo 32 bytes). **Nunca** versione o valor.
-
-### Passo 1 — ambiente e dependências
+Python 3.10 ou mais novo. Um único venv atende os dois processos. As versões estão travadas, com `==`, em `pyproject.toml` (na raiz) e em `requirements.txt`, com os mesmos pacotes. Não há `package.json` nem lockfile.
 
 ```bash
 cd desafio-a2a-com-mcp
@@ -32,150 +11,69 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-> `requirements.txt` (na raiz) atende aos dois processos com um único venv e versões travadas
-> (SDK oficial `mcp` v2). Há também `servidor-mcp/requirements.txt` e `agente/requirements.txt`
-> com as dependências diretas de cada componente, caso prefira ambientes separados.
-
-### Passo 2 — gerar e exportar o segredo do `requestState`
+O mesmo conjunto pode ser instalado pelo `pyproject.toml`:
 
 ```bash
-export REQUEST_STATE_SECRET=$(python -c "import secrets; print(secrets.token_hex(32))")
+pip install .
 ```
 
-O segredo **não** fica no código nem no repositório: é lido de `REQUEST_STATE_SECRET` a cada
-subida. Sem ele, o servidor MCP se recusa a iniciar e mostra exatamente este comando de geração.
-O mesmo segredo mantém o `requestState` verificável **mesmo após reiniciar o servidor** (a chave é
-derivada do segredo, não gerada em memória).
+Os dois comandos instalam só dependências. O servidor e o agente continuam sendo executados da raiz do clone.
 
-### Passo 3 — subir os dois processos (dois terminais)
-
-**Terminal A — servidor MCP (porta 7301):**
+Gere o segredo que sela o `requestState` e exporte-o no mesmo shell do servidor. O valor não entra no código nem no repositório.
 
 ```bash
-export REQUEST_STATE_SECRET=...   # o mesmo do passo 2
+export REQUEST_STATE_SECRET=$(python3 -c "import secrets; print(secrets.token_hex(32))")
+```
+
+Dois terminais, nesta ordem. O servidor MCP recusa subir se a variável estiver ausente ou tiver menos de 32 bytes.
+
+```bash
+# terminal A — porta 7301, POST /mcp
+export REQUEST_STATE_SECRET=...   # o mesmo valor gerado acima
 ./subir-mcp.sh
 ```
 
-**Terminal B — agente A2A (porta 7300):**
-
 ```bash
+# terminal B — porta 7300, GET /.well-known/agent-card.json e POST /a2a
 ./subir-agente.sh
 ```
 
-Os scripts ativam o `.venv` (se existir), aplicam os padrões de host/porta e sobem o processo.
-O agente lê `MCP_URL` (padrão `http://127.0.0.1:7301/mcp`) para encontrar o servidor MCP.
-
-### Passo 4 — validar (sempre com os dois processos recém-iniciados)
+Com os dois processos recém-iniciados (as reservas ficam em memória e alteram a execução seguinte):
 
 ```bash
 python3 validador/validar.py --agente http://localhost:7300 --mcp http://localhost:7301
 ```
 
-> **Importante:** reinicie os dois processos antes de uma validação completa. As reservas feitas
-> em uma execução ficam vivas em memória e mudam o resultado da seguinte — o próprio validador
-> avisa isso. O resultado esperado é **36/36** e saída `0` (ver seção 4).
+O resultado esperado é 36/36 e código de saída 0. O `trace-id` impresso na primeira linha deve aparecer no stderr do servidor MCP.
 
-### Conferindo a propagação do `traceparent`
-
-O validador imprime um `trace-id` no início. Procure esse mesmo valor no **stderr do servidor MCP**:
-ele aparece lá porque o agente repassa o header `traceparent` recebido no A2A para dentro das
-chamadas MCP (via `_meta`). É a prova, em log, de que o rastro atravessa a ponte ponta a ponta.
-
----
+O roteiro manual, com ids reais de Task, está em `scripts/aceite.sh`. Ele usa `curl` e, se existir, `jq`; sem `jq`, lê o JSON com o Python 3 da biblioteca padrão. Rode-o também com os dois processos recém-iniciados.
 
 ## 2. Onde a ponte acontece
 
-A ponte é o encontro de dois mecanismos de estado em protocolos **sem sessão**:
+Arquivo `agente/agente.py`.
 
-- **MCP** carrega o estado no `requestState` do MRTR: quando falta informação, o servidor **termina
-  a resposta** com `input_required` e devolve um `requestState` selado; o cliente reenvia o pedido
-  — com um **id novo** — carregando a resposta e o mesmo `requestState`.
-- **A2A** carrega o estado na **Task**, que tem identidade, estado e produto.
+`input_required` vira `TASK_STATE_INPUT_REQUIRED` em `_aplicar_resultado_inicial`. O `requestState` fica só em `task["pendente"]`. `task_para_dict` não serializa esse campo, então a resposta A2A não contém a string `requestState`.
 
-No meio do agente, os dois se encontram em `agente/agente.py`:
+O mesmo valor volta ao servidor em `continuar_task`, nas chamadas `chamar_mcp(..., request_state=estado)`. Aceite reenvia `inputResponses` com a mesma chave e `action: accept`. Recusa reenvia `action: decline` e a Task vai para `TASK_STATE_CANCELED`.
 
-1. **`novo_task` / `chamar_mcp`** — o agente chama `reservar_sala` no servidor MCP com
-   `allow_input_required=True`. Se a sala está ocupada, o servidor responde `input_required`
-   (não uma pergunta síncrona).
-2. **A pausa** — em `_aplicar_resultado_inicial`, ao ver `input_required`, o agente **interrompe a
-   Task** em `TASK_STATE_INPUT_REQUIRED`, guarda em `task["pendente"]` o `requestState` opaco, a
-   chave do pedido, os argumentos originais e o enum de alternativas — tudo **ligado àquela Task** —
-   e devolve ao cliente A2A só a pergunta (`"alternativas: sala-fusca, sala-mirante"`). Ele **não
-   responde por conta própria** nem trava esperando.
-3. **A retomada** — quando chega uma continuação referenciando a Task (`taskId` presente),
-   `continuar_task` repete o `tools/call` MCP **com um id JSON-RPC novo** (o SDK gera a cada
-   chamada), reenviando `inputResponses` + o `requestState` selado. A reserva conclui e vira o
-   artifact `reserva` da Task (`TASK_STATE_COMPLETED`).
+O cliente MCP (`HostMcp`) permanece aberto durante a vida do processo. O contador de id JSON-RPC não recomeça entre o `tools/call` inicial e o retry, então os dois ids são diferentes. Cada reserva chama `tools/list` de novo, em `_selecionar_ferramenta`, antes do `tools/call`, e leva o `traceparent` daquela Task. O nome chamado é o que a lista devolveu (`reservar_sala`).
 
-Detalhes que fazem a ponte ser honesta:
-
-- **O agente nunca responde à elicitation sozinho.** Ele registra um `elicitation_callback` que
-  apenas **falha alto** se for acionado (`_callback_proibido`). A capability `elicitation.form` é
-  declarada só para o servidor aceitar devolver a elicitation; o `allow_input_required=True` garante
-  que o `input_required` chega **cru** ao agente, para ser repassado ao A2A.
-- **O `requestState` é opaco e nunca vaza.** Ele é guardado em campo interno da Task e **jamais** é
-  serializado em resposta A2A (`task_para_dict` só expõe `id`, `contextId`, `status`, `history`,
-  `artifacts`). É o que a verificação 34 exige.
-- **A recusa também atravessa a ponte.** `escolha=recusar` vira um `decline` enviado ao MCP (com o
-  `requestState` selado); o agente conclui a Task em `TASK_STATE_CANCELED`.
-
----
+A versão da política não é constante. `ler_versao_politica` faz `resources/read` de `politica://uso`. `extrair_versao_politica` lê a primeira linha no formato `versao: <valor>`. `_concluir` grava esse valor no artifact `reserva`, no campo `politica`. Texto ilegível ou falha de leitura termina a Task em `TASK_STATE_FAILED`, sem versão inventada.
 
 ## 3. Decisões técnicas
 
-- **SDK oficial MCP v2 (`mcp==2.3.0`), versões travadas.** Nada de implementar o protocolo na mão.
-- **`discover()`, não `initialize()`, no cliente MCP.** O handshake legado (`initialize`) negocia o
-  protocolo `2025-11-25`, no qual o servidor tentaria abrir um **canal de volta** no meio da tool —
-  e no transporte stateless esse canal não existe (o erro diz exatamente isso). `discover()` negocia
-  o `2026-07-28`, que expressa o MRTR **terminando a resposta** com `input_required`. Essa é a
-  primeira fricção plantada no desafio, resolvida pela pista certa.
-- **MRTR por `Resolve` + `Elicit` no servidor.** A tool `reservar_sala` declara um parâmetro
-  resolvido (`Resolve(escolha_de_sala)`). O resolver valida o pedido, e: sala livre → reserva
-  direto; conflito sem alternativa → `ToolError`; conflito com alternativas → `Elicit` com um schema
-  `form` cujo campo `sala` é um enum das alternativas. O servidor **não inicia request**: termina a
-  resposta pedindo informação.
-- **`requestState` selado pelo SDK, a partir de `REQUEST_STATE_SECRET`.** Usando
-  `RequestStateSecurity(keys=[segredo])`, o envelope liga `(alvo, digest dos argumentos, principal)`.
-  Isso dá, **de graça**, as verificações 17 (bytes adulterados → `-32602`) e 18 (argumentos
-  adulterados no retry não tomam efeito: valem os valores selados). O segredo vem do ambiente, com
-  mínimo de 32 bytes — nunca do código.
-- **Processo como `__main__`.** O servidor roda como `python servidor.py` para que a chave do
-  resolver seja `__main__:escolha_de_sala`, igual aos exemplos de wire do starter.
-- **Uma sessão MCP por chamada.** Como o servidor é `stateless_http` e todo o estado viaja no
-  `requestState`, cada `tools/call` abre a própria sessão. Simples, sem estado compartilhado entre
-  requisições concorrentes — o que deixa duas Tasks pausadas ao mesmo tempo (verificação 33) sem
-  risco de interferência.
-- **Agente determinístico, sem LLM.** Pedido em formato fixo (`parse_reservar` / `parse_escolha`) e
-  decisão por regra. Escolha fora do enum mantém a Task pausada; o mesmo pedido produz sempre a mesma
-  pausa (verificações 29 e 36). Prova prática da opacidade do A2A.
-- **A2A v1.0 no Agent Card.** `supportedInterfaces[]` com `protocolBinding: "JSONRPC"` e
-  `protocolVersion: "1.0"` (não os campos `interfaces`/`preferredTransport` da v0.x). Respostas no
-  formato `result.task` com `history` e `artifacts`, espelhando os exemplos de wire.
-- **`dados/`, `validador/` e `exemplos/` não são tocados.** A entrega preenche apenas
-  `servidor-mcp/` e `agente/`, mais os scripts e o README na raiz.
+O `requestState` é selado pelo SDK (`RequestStateSecurity` em `servidor-mcp/servidor.py`), com a chave lida de `REQUEST_STATE_SECRET`. O envelope é AES-256-GCM. O TTL de produção é o padrão do SDK, 600 segundos (10 minutos), dentro da faixa de 5 a 30 minutos. Estado adulterado ou expirado responde `-32602`. O mesmo segredo permite concluir o retry depois de reiniciar só o processo MCP. Não há segredo no código.
 
-### Estrutura da entrega
+As Tasks ficam no dicionário `TASKS` de `agente/agente.py`, em memória, enquanto o processo do agente estiver no ar. As reservas feitas depois da carga de `dados/reservas.json` ficam na lista `RESERVAS` do processo MCP. Reiniciar cada processo esquece o que ele guardava.
 
-```
-desafio-a2a-com-mcp/
-├── servidor-mcp/servidor.py      # servidor MCP (Streamable HTTP, porta 7301)
-├── agente/agente.py              # host MCP por dentro + servidor A2A por fora (porta 7300)
-├── subir-mcp.sh                  # sobe o servidor MCP (exige REQUEST_STATE_SECRET)
-├── subir-agente.sh               # sobe o agente A2A
-├── requirements.txt              # dependências travadas (venv único)
-├── dados/  validador/  exemplos/ # entregues prontos no starter (intactos)
-└── README.md
-```
-
----
+O agente é um processo HTTP separado. Não importa funções do servidor. Não calcula conflito, alternativa nem política: repete o enum que o MCP devolveu e a primeira linha do recurso. Não há SDK de LLM. Cada solicitação MCP anuncia exatamente `{"elicitation": {"form": {}}}`. `_restringir_elicitation_a_form` tira o `url` que o SDK acrescentaria ao registrar o callback. O callback `_callback_proibido` não responde à pergunta: falha se for chamado. O `input_required` chega cru (`allow_input_required=True`) e a Task pausa.
 
 ## 4. Saída do validador
 
-Execução com os **dois processos recém-iniciados** (`python3 validador/validar.py --agente
-http://localhost:7300 --mcp http://localhost:7301`), **36/36** verdes, saída `0`:
+Execução com os dois processos recém-iniciados, depois da revisão deste README. Comando: `python3 validador/validar.py --agente http://localhost:7300 --mcp http://localhost:7301`. Código de saída 0. O texto abaixo é o de `logs/validador.txt`.
 
 ```
-trace-id desta execucao: 60dd96fe9bdd55889cc048b6bed0ff78
+trace-id desta execucao: 38fdfccda1d3a0229900d0f25073a0d3
 procure esse valor no stderr do servidor MCP para conferir a propagacao do traceparent.
 
 PASS 01 tools/list traz as tres tools
@@ -219,5 +117,12 @@ PASS 36 o agente e deterministico: o mesmo pedido produz a mesma pausa
 resumo: 36 passaram, 0 falharam, de 36 verificacoes
 ```
 
-O `trace-id` acima aparece no stderr do servidor MCP, confirmando a propagação do `traceparent`
-do cliente A2A até as chamadas MCP.
+Trecho do stderr do MCP na mesma execução (`logs/mcp-stderr.log`). O `tools/list` do agente vem antes do primeiro `tools/call` dele, e os dois carregam o trace-id. O par da pausa de `sala-garagem` às 14:00 usa ids diferentes (inicial `7`, retomada `10`).
+
+```
+35:MCP <- metodo=resources/read id=2 nome=politica://uso ... traceparent=00-38fdfccda1d3a0229900d0f25073a0d3-...
+36:MCP <- metodo=tools/list id=3 ... traceparent=00-38fdfccda1d3a0229900d0f25073a0d3-...
+37:MCP <- metodo=tools/call id=4 ... fase=inicial sala=sala-porao ... traceparent=00-38fdfccda1d3a0229900d0f25073a0d3-...
+40:MCP <- metodo=tools/call id=7 ... fase=inicial sala=sala-garagem inicio=2026-11-03T14:00:00-03:00 traceparent=00-38fdfccda1d3a0229900d0f25073a0d3-...
+43:MCP <- metodo=tools/call id=10 ... fase=retomada sala=sala-garagem inicio=2026-11-03T14:00:00-03:00 traceparent=00-38fdfccda1d3a0229900d0f25073a0d3-...
+```

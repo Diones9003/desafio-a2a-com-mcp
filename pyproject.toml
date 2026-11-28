@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "central-de-salas"
+version = "1.0.0"
+description = "Agente A2A com servidor MCP da Central de Salas (A Ponte)"
+requires-python = ">=3.10"
+dependencies = [
+    "mcp==2.3.0",
+    "mcp-types==2.3.0",
+    "pydantic==2.14.4",
+    "starlette==1.10.0",
+    "uvicorn==0.54.0",
+    "cryptography==50.0.2",
+    "anyio==4.16.0",
+    "httpx2==2.16.2",
+]
+
+[tool.setuptools]
+py-modules = []
